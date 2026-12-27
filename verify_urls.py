@@ -19,7 +19,6 @@ import re
 import asyncio
 import aiohttp
 import argparse
-import sys
 import time
 import json
 import sys
@@ -123,7 +122,42 @@ class URLValidator:
             print(f"Checking {len(to_check)} URLs")
         return to_check, cached
 
+    @staticmethod
+    def _is_safe_public_url(url: str) -> bool:
+        import ipaddress
+        import socket
+        from urllib.parse import urlparse
+
+        parsed = urlparse(url)
+        if parsed.scheme not in ("http", "https") or not parsed.hostname:
+            return False
+        host = parsed.hostname.lower()
+        if host in ("localhost", "localhost.localdomain") or host.endswith((".local", ".internal")):
+            return False
+        try:
+            infos = socket.getaddrinfo(host, None)
+        except OSError:
+            return False
+        for info in infos:
+            ip_str = str(info[4][0]).split("%")[0]
+            try:
+                addr = ipaddress.ip_address(ip_str)
+            except ValueError:
+                return False
+            if (
+                addr.is_private
+                or addr.is_loopback
+                or addr.is_link_local
+                or addr.is_unspecified
+                or addr.is_multicast
+                or addr.is_reserved
+            ):
+                return False
+        return True
+
     async def check_one(self, session: aiohttp.ClientSession, url: str) -> URLResult:
+        if not self._is_safe_public_url(url):
+            return URLResult(url, URLStatus.ERROR, error_message="refused non-public URL")
         async with self.semaphore:
             start = time.time()
             headers = {"User-Agent": "Mozilla/5.0 (compatible; awesome-harness-url-checker/1.0)"}
@@ -132,13 +166,19 @@ class URLValidator:
                     async with session.get(
                         url, headers=headers,
                         timeout=aiohttp.ClientTimeout(total=self.timeout),
-                        allow_redirects=True
+                        allow_redirects=False
                     ) as resp:
                         elapsed = time.time() - start
-                        final = str(resp.url) if str(resp.url) != url else None
+                        if resp.status in (301, 302, 303, 307, 308):
+                            loc = resp.headers.get("Location", "")
+                            if loc and not self._is_safe_public_url(loc):
+                                return URLResult(url, URLStatus.ERROR, resp.status,
+                                                 error_message="refused non-public redirect target",
+                                                 response_time=elapsed)
+                            return URLResult(url, URLStatus.REDIRECTED, resp.status, loc or None,
+                                             response_time=elapsed)
                         if resp.status == 200:
-                            return URLResult(url, URLStatus.REDIRECTED if final else URLStatus.SUCCESS,
-                                             resp.status, final, response_time=elapsed)
+                            return URLResult(url, URLStatus.SUCCESS, resp.status, None, response_time=elapsed)
                         if resp.status == 404:
                             return URLResult(url, URLStatus.NOT_FOUND, resp.status, response_time=elapsed)
                         if attempt == self.max_retries:
